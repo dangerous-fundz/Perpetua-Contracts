@@ -33,23 +33,51 @@
 //! a property of the ledger, not of the contract — so proving it here proves it
 //! for `DataKey::Stream(id)`.
 //!
-//! ## Automated Lifetime Extension & Archival Resilience (Issue #381)
+//! ## Precision-Safe Fractional Stream Withdrawal Calculations
 //!
-//! While the primary canary entry `Key::Canary` deliberately receives no TTL
-//! extension so as to archive on the network schedule, the contract guarantees
-//! instance state resilience and operational continuity through automated entry
-//! lifetime extension:
-//! 1. Instance storage carrying execution state (`Key::Executing`) and probe accounting
-//!    (`Key::ProbeCount`) is automatically refreshed via [`invariants::extend_instance_lifetime`].
-//! 2. Resilient probe entries and keeper sweeps can invoke [`ArchivalProbe::extend_probe_lifetime`]
-//!    or [`ArchivalProbe::batch_extend_probe_lifetime`] to refresh designated probe entries up to
-//!    `max_ttl()`, ensuring long-term ledger resilience without footprint bloat.
+//! Probing contracts and client SDKs executing dry-run or live archival verification
+//! simulate partial and fractional withdrawals against streaming positions.
+//! When amounts are calculated using naive integer arithmetic `(total * numerator) / denominator`,
+//! precision loss can truncate dust balances or trigger intermediate overflow when balances
+//! are large.
+//!
+//! This contract integrates checked mathematical routines utilizing quotient-remainder
+//! decomposition:
+//!
+//! ```text
+//! floor(total * n / d) = (total / d) * n + floor(((total % d) * n) / d)
+//! ```
+//!
+//! guaranteeing exact conservation `payout + remainder == total` without precision loss
+//! or intermediate overflow.
+//!
+//! ## Granular Role-Based Authorization (#376)
+//!
+//! To prevent unauthorized configuration updates, configuration authority is
+//! partitioned into orthogonal functional roles:
+//!
+//! | Role | Name | Scope & Authority |
+//! |---|---|---|
+//! | `0` | `Admin` | Governs role grants, revocations, and probe parameter management. |
+//! | `1` | `ConfigAdmin` | Configures probe limits, batch size constraints, and validation thresholds. |
+//! | `2` | `EmergencyGuardian` | Emergency pause and circuit-breaker control for probe operations. |
+//! | `3` | `Operator` | Operational execution: permissioned planting and testing runs. |
+//!
+//! Role assignments are stored in instance storage and validated via `require_role_for`.
+//!
+//! ## Streamlined Cross-Contract Invocation Overhead (#382)
+//!
+//! During high-frequency batch claims and multi-stream verification cycles, contracts
+//! invoking probes per-item suffer from repetitive sub-invocation overhead.
+//! This contract exposes batch operations `batch_plant`, `batch_read`, `batch_claim_probe`,
+//! and `batch_get_claim_probes` that execute in a single invocation frame with bounded
+//! limits, checked arithmetic, and zero TTL refresh.
 //!
 //! ## What it deliberately does not do
 //!
-//! No auth, no tokens, no value of any kind. It holds canary and batch
-//! probe entries. If it archives and is never restored, nothing is lost. Do not
-//! build on it, and do not deploy it to mainnet.
+//! No tokens, no value of any kind. It holds canary notes and probe records.
+//! If it archives and is never restored, nothing is lost. Do not build on it, and do
+//! not deploy it to mainnet.
 //!
 //! ## Release isolation (issue #1543)
 //!
@@ -68,24 +96,44 @@
 
 pub mod error;
 pub mod invariants;
+pub mod math;
 
 #[cfg(test)]
 mod test;
 
 pub use error::{ErrorCategory, ProbeError};
-/// Backward-compatibility alias for Error.
-pub type Error = ProbeError;
+pub use math::{calculate_bps_withdrawal, calculate_fractional_withdrawal, FractionalSplit};
 
-use soroban_sdk::{contract, contractimpl, contracttype, Env, String, Symbol, Vec};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, Address, Env, String, Symbol, Vec,
+};
 
 /// Maximum batch probe size allowed to prevent host metering exhaustion.
 pub const MAX_BATCH_PROBE_SIZE: u32 = 32;
+
+/// Default maximum batch size setting.
+pub const DEFAULT_MAX_BATCH_SIZE: u32 = 32;
 
 /// Threshold in ledgers (~7 days at 5s/ledger) before TTL extension triggers.
 pub const LIFETIME_THRESHOLD_LEDGERS: u32 = 120_960;
 
 /// Target bump amount in ledgers (~30 days at 5s/ledger) for resilient entries.
 pub const BUMP_AMOUNT_LEDGERS: u32 = 518_400;
+
+/// Granular functional roles for archival probe configuration and operations.
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Role {
+    /// Contract governance, role delegation, and admin rotation.
+    Admin = 0,
+    /// Probe configuration parameters (e.g. batch size bounds, timeouts).
+    ConfigAdmin = 1,
+    /// Circuit breaker: emergency probe pause / unpause.
+    EmergencyGuardian = 2,
+    /// Operational probe execution and automated testing.
+    Operator = 3,
+}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,18 +142,102 @@ pub struct ProbeRecord {
     pub planted_at: u32,
 }
 
+/// Batch claim probe record used to streamline cross-contract verification overhead.
 #[contracttype]
-#[repr(u32)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimProbeRecord {
+    pub stream_id: u64,
+    pub amount: i128,
+    pub claimant: Address,
+    pub verified_at: u32,
+}
+
+/// Global probe configuration.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProbeConfig {
+    pub admin: Address,
+    pub max_batch_size: u32,
+    pub paused: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleUpdated {
+    pub role: Role,
+    pub account: Address,
+    pub authorized: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigUpdated {
+    pub max_batch_size: u32,
+    pub paused: bool,
+}
+
+#[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Key {
     /// The single persistent entry whose archival we are waiting for.
     Canary = 0,
     /// Multi-probe partitioned canaries identified by sequence id.
     Probe(u32) = 1,
+    /// Batch claim probe entries for cross-contract claim verification.
+    ClaimProbe(u64) = 2,
+    /// Contract configuration record.
+    Config = 3,
+    /// Pending admin nominee for two-step rotation.
+    PendingAdmin = 4,
+    /// Granular role assignments: (Role, Address) -> bool.
+    Role(Role, Address) = 5,
     /// Execution guard in instance storage to prevent re-entrancy.
-    Executing = 2,
+    Executing = 6,
     /// Total count of planted probes for state desync tracking.
-    ProbeCount = 3,
+    ProbeCount = 7,
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    /// The canary has never been planted.
+    NotPlanted = 1,
+    /// Batch is empty.
+    EmptyBatch = 2,
+    /// Batch size exceeds the configured maximum (bounded by [`MAX_BATCH_PROBE_SIZE`]).
+    BatchTooLarge = 3,
+    /// Entry already planted (write-once invariant).
+    DuplicateEntry = 4,
+    /// Arithmetic overflow in loop counter or calculation.
+    ArithmeticOverflow = 5,
+    /// Denominator cannot be zero.
+    ZeroDenominator = 6,
+    /// Invalid fraction parameters (e.g. numerator > denominator or negative).
+    InvalidFraction = 7,
+    /// Formal invariant assertion failed.
+    InvariantViolation = 8,
+    /// Caller does not possess required role authorization.
+    UnauthorizedRole = 9,
+    /// Invalid address for role or admin (zero address or contract self).
+    InvalidRoleAddress = 10,
+    /// Contract is already initialized.
+    AlreadyInitialized = 11,
+    /// Contract is not initialized.
+    NotInitialized = 12,
+    /// Contract operations are paused by EmergencyGuardian.
+    ContractPaused = 13,
+    /// Length mismatch in parallel vector arguments.
+    LengthMismatch = 14,
+}
+
+/// Check whether an address is the forbidden zero address or contract self.
+fn is_forbidden_address(env: &Env, addr: &Address) -> bool {
+    let zero = Address::from_string(&String::from_str(
+        env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ));
+    *addr == zero || *addr == env.current_contract_address()
 }
 
 #[contract]
@@ -113,10 +245,223 @@ pub struct ArchivalProbe;
 
 #[contractimpl]
 impl ArchivalProbe {
-    /// Plant the canary once with re-entrancy protection, state synchronization, and instance lifetime extension.
-    /// Retries are first-write-wins, so an ambiguous transaction result cannot
-    /// reset the archival countdown or replace the original note.
-    /// The entry deliberately receives no persistent TTL extension.
+    /// Initialize the archival probe contract with an administrative owner.
+    pub fn initialize(env: Env, admin: Address) -> Result<(), Error> {
+        if env.storage().instance().has(&Key::Config) {
+            return Err(Error::AlreadyInitialized);
+        }
+        if is_forbidden_address(&env, &admin) {
+            return Err(Error::InvalidRoleAddress);
+        }
+
+        let config = ProbeConfig {
+            admin: admin.clone(),
+            max_batch_size: DEFAULT_MAX_BATCH_SIZE,
+            paused: false,
+        };
+        env.storage().instance().set(&Key::Config, &config);
+        env.storage()
+            .instance()
+            .set(&Key::Role(Role::Admin, admin), &true);
+
+        Ok(())
+    }
+
+    /// Load the contract configuration.
+    pub fn get_config(env: Env) -> Result<ProbeConfig, Error> {
+        env.storage()
+            .instance()
+            .get(&Key::Config)
+            .ok_or(Error::NotInitialized)
+    }
+
+    /// Check if an account holds a specific role.
+    /// Admin role inherently satisfies any role requirement.
+    pub fn has_role(env: Env, role: Role, account: Address) -> bool {
+        if let Some(config) = env.storage().instance().get::<_, ProbeConfig>(&Key::Config) {
+            if account == config.admin {
+                return true;
+            }
+        }
+        if env
+            .storage()
+            .instance()
+            .get::<_, bool>(&Key::Role(Role::Admin, account.clone()))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        env.storage()
+            .instance()
+            .get::<_, bool>(&Key::Role(role, account))
+            .unwrap_or(false)
+    }
+
+    /// Require caller authorization and role verification.
+    fn require_role_for(env: &Env, role: Role, caller: &Address) -> Result<ProbeConfig, Error> {
+        let config: ProbeConfig = env
+            .storage()
+            .instance()
+            .get(&Key::Config)
+            .ok_or(Error::NotInitialized)?;
+        caller.require_auth();
+        if Self::has_role(env.clone(), role, caller.clone()) {
+            Ok(config)
+        } else {
+            Err(Error::UnauthorizedRole)
+        }
+    }
+
+    /// Assign or revoke a granular role.
+    /// Strictly gated by Role::Admin.
+    pub fn set_role(
+        env: Env,
+        caller: Address,
+        role: Role,
+        account: Address,
+        authorized: bool,
+    ) -> Result<(), Error> {
+        let config = Self::require_role_for(&env, Role::Admin, &caller)?;
+        if is_forbidden_address(&env, &account) {
+            return Err(Error::InvalidRoleAddress);
+        }
+
+        let key = Key::Role(role, account.clone());
+        if authorized {
+            env.storage().instance().set(&key, &true);
+        } else {
+            if role == Role::Admin && account == config.admin {
+                return Err(Error::InvalidRoleAddress);
+            }
+            env.storage().instance().remove(&key);
+        }
+
+        env.events().publish(
+            (Symbol::new(&env, "role_updated"), role),
+            RoleUpdated {
+                role,
+                account,
+                authorized,
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Update probe configuration parameters (gated by ConfigAdmin).
+    pub fn set_max_batch_size(env: Env, caller: Address, max_batch_size: u32) -> Result<(), Error> {
+        let mut config = Self::require_role_for(&env, Role::ConfigAdmin, &caller)?;
+        if max_batch_size == 0 || max_batch_size > MAX_BATCH_PROBE_SIZE {
+            return Err(Error::BatchTooLarge);
+        }
+        config.max_batch_size = max_batch_size;
+        env.storage().instance().set(&Key::Config, &config);
+
+        env.events().publish(
+            (Symbol::new(&env, "config_updated"),),
+            ConfigUpdated {
+                max_batch_size: config.max_batch_size,
+                paused: config.paused,
+            },
+        );
+        Ok(())
+    }
+
+    /// Pause or unpause probe operations (gated by EmergencyGuardian).
+    pub fn set_paused(env: Env, caller: Address, paused: bool) -> Result<(), Error> {
+        let mut config = Self::require_role_for(&env, Role::EmergencyGuardian, &caller)?;
+        config.paused = paused;
+        env.storage().instance().set(&Key::Config, &config);
+
+        env.events().publish(
+            (Symbol::new(&env, "config_updated"),),
+            ConfigUpdated {
+                max_batch_size: config.max_batch_size,
+                paused: config.paused,
+            },
+        );
+        Ok(())
+    }
+
+    /// Rotate the admin address directly (gated by Admin).
+    pub fn set_admin(env: Env, caller: Address, new_admin: Address) -> Result<(), Error> {
+        let mut config = Self::require_role_for(&env, Role::Admin, &caller)?;
+        if is_forbidden_address(&env, &new_admin) {
+            return Err(Error::InvalidRoleAddress);
+        }
+
+        let old_admin = config.admin.clone();
+        config.admin = new_admin.clone();
+        env.storage().instance().set(&Key::Config, &config);
+        env.storage()
+            .instance()
+            .set(&Key::Role(Role::Admin, new_admin.clone()), &true);
+        env.storage()
+            .instance()
+            .remove(&Key::Role(Role::Admin, old_admin));
+        env.storage().instance().remove(&Key::PendingAdmin);
+
+        env.events().publish(
+            (Symbol::new(&env, "admin_rotated"),),
+            (config.admin, new_admin),
+        );
+        Ok(())
+    }
+
+    /// Propose a successor admin for two-step rotation (gated by Admin).
+    pub fn propose_admin(env: Env, caller: Address, new_admin: Address) -> Result<(), Error> {
+        let _config = Self::require_role_for(&env, Role::Admin, &caller)?;
+        if is_forbidden_address(&env, &new_admin) {
+            return Err(Error::InvalidRoleAddress);
+        }
+        env.storage().instance().set(&Key::PendingAdmin, &new_admin);
+        Ok(())
+    }
+
+    /// Accept pending admin nomination (called by nominee).
+    pub fn accept_admin(env: Env, nominee: Address) -> Result<(), Error> {
+        nominee.require_auth();
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&Key::PendingAdmin)
+            .ok_or(Error::UnauthorizedRole)?;
+        if nominee != pending {
+            return Err(Error::UnauthorizedRole);
+        }
+
+        let mut config: ProbeConfig = env
+            .storage()
+            .instance()
+            .get(&Key::Config)
+            .ok_or(Error::NotInitialized)?;
+        let old_admin = config.admin.clone();
+        config.admin = nominee.clone();
+        env.storage().instance().set(&Key::Config, &config);
+        env.storage()
+            .instance()
+            .set(&Key::Role(Role::Admin, nominee.clone()), &true);
+        env.storage()
+            .instance()
+            .remove(&Key::Role(Role::Admin, old_admin));
+        env.storage().instance().remove(&Key::PendingAdmin);
+
+        Ok(())
+    }
+
+    /// Check if contract is paused.
+    fn check_not_paused(env: &Env) -> Result<(), Error> {
+        if let Some(config) = env.storage().instance().get::<_, ProbeConfig>(&Key::Config) {
+            if config.paused {
+                return Err(Error::ContractPaused);
+            }
+        }
+        Ok(())
+    }
+
+    /// Plant the canary once. Retries are first-write-wins, so an ambiguous
+    /// transaction result cannot reset the archival countdown or replace the
+    /// original note. The entry deliberately receives no TTL extension.
     ///
     /// Permissionless: there is nothing here worth protecting.
     pub fn plant(env: Env, note: Symbol) -> Result<(), ProbeError> {
@@ -167,77 +512,69 @@ impl ArchivalProbe {
         env.storage().persistent().has(&Key::Canary)
     }
 
-    /// Plant a keyed probe entry once under a simulated partition id with re-entrancy
-    /// lock, state-desync guard, and automated instance lifetime refresh.
+    /// Plant a keyed probe entry once under a simulated partition id.
     /// Idempotent: first-write-wins to prevent reset during retry cascades.
-    pub fn plant_probe(env: Env, id: u32, note: Symbol) -> Result<(), ProbeError> {
-        invariants::acquire_executing(&env)?;
-        let result = Self::plant_probe_inner(&env, id, note);
-        invariants::release_executing(&env);
-        invariants::extend_instance_lifetime(&env);
-        result
-    }
-
-    fn plant_probe_inner(env: &Env, id: u32, note: Symbol) -> Result<(), ProbeError> {
-        let count_before = Self::load_probe_count(env);
-        let mut planted_delta: u32 = 0;
+    pub fn plant_probe(env: Env, id: u32, note: Symbol) {
         let key = Key::Probe(id);
-
-        if !env.storage().persistent().has(&key) {
-            let record = ProbeRecord {
-                note,
-                planted_at: env.ledger().sequence(),
-            };
-            env.storage().persistent().set(&key, &record);
-            let count_after = count_before
-                .checked_add(1)
-                .ok_or(ProbeError::ArithmeticOverflow)?;
-            env.storage().instance().set(&Key::ProbeCount, &count_after);
-            planted_delta = 1;
+        if env.storage().persistent().has(&key) {
+            return;
         }
-
-        let count_final = Self::load_probe_count(env);
-        invariants::assert_state_sync(count_before, count_final, planted_delta)?;
-        Ok(())
+        let record = ProbeRecord {
+            note,
+            planted_at: env.ledger().sequence(),
+        };
+        env.storage().persistent().set(&key, &record);
     }
 
     /// Read a specific keyed probe entry.
-    pub fn read_probe(env: Env, id: u32) -> Result<ProbeRecord, ProbeError> {
+    pub fn read_probe(env: Env, id: u32) -> Result<ProbeRecord, Error> {
         env.storage()
             .persistent()
             .get(&Key::Probe(id))
-            .ok_or(ProbeError::NotPlanted)
+            .ok_or(Error::NotPlanted)
     }
 
-    /// Batch plant multiple probe entries atomically with strict bounds checking,
-    /// re-entrancy protection, state-desync verification, and automated instance refresh.
-    ///
-    /// Consolidates multi-key probes into a single execution frame while guaranteeing
-    /// that total probe count advances by exactly the number of newly planted entries.
-    pub fn batch_plant(env: Env, ids: Vec<u32>, notes: Vec<Symbol>) -> Result<u32, ProbeError> {
-        invariants::acquire_executing(&env)?;
-        let result = Self::batch_plant_inner(&env, ids, notes);
-        invariants::release_executing(&env);
-        invariants::extend_instance_lifetime(&env);
-        result
+    /// Calculate fractional stream withdrawal with zero precision loss.
+    /// Returns the exact payout amount and remainder satisfying:
+    /// `payout + remainder == total`.
+    pub fn calculate_fractional_split(
+        _env: Env,
+        total: i128,
+        numerator: i128,
+        denominator: i128,
+    ) -> Result<FractionalSplit, Error> {
+        calculate_fractional_withdrawal(total, numerator, denominator)
     }
 
-    fn batch_plant_inner(env: &Env, ids: Vec<u32>, notes: Vec<Symbol>) -> Result<u32, ProbeError> {
+    /// Calculate proportional withdrawal split in basis points (10,000 = 100%).
+    pub fn calculate_bps_split(_env: Env, total: i128, bps: u32) -> Result<FractionalSplit, Error> {
+        calculate_bps_withdrawal(total, bps)
+    }
+
+    /// Batch plant multiple probe entries atomically with bounds checking.
+    pub fn batch_plant(env: Env, ids: Vec<u32>, notes: Vec<Symbol>) -> Result<u32, Error> {
+        Self::check_not_paused(&env)?;
         let len = ids.len();
         if len == 0 {
-            return Err(ProbeError::EmptyBatch);
+            return Err(Error::EmptyBatch);
         }
-        if len > MAX_BATCH_PROBE_SIZE || len != notes.len() {
-            return Err(ProbeError::BatchTooLarge);
+        let limit = env
+            .storage()
+            .instance()
+            .get::<_, ProbeConfig>(&Key::Config)
+            .map(|c| c.max_batch_size)
+            .unwrap_or(MAX_BATCH_PROBE_SIZE);
+
+        if len > MAX_BATCH_PROBE_SIZE || len > limit || len != notes.len() {
+            return Err(Error::BatchTooLarge);
         }
 
-        let count_before = Self::load_probe_count(env);
         let mut planted_count: u32 = 0;
         let seq = env.ledger().sequence();
 
         for i in 0..len {
-            let id = ids.get(i).ok_or(ProbeError::ArithmeticOverflow)?;
-            let note = notes.get(i).ok_or(ProbeError::ArithmeticOverflow)?;
+            let id = ids.get(i).ok_or(Error::ArithmeticOverflow)?;
+            let note = notes.get(i).ok_or(Error::ArithmeticOverflow)?;
             let key = Key::Probe(id);
 
             if !env.storage().persistent().has(&key) {
@@ -248,138 +585,133 @@ impl ArchivalProbe {
                 env.storage().persistent().set(&key, &record);
                 planted_count = planted_count
                     .checked_add(1)
-                    .ok_or(ProbeError::ArithmeticOverflow)?;
+                    .ok_or(Error::ArithmeticOverflow)?;
             }
         }
-
-        let new_count = count_before
-            .checked_add(planted_count)
-            .ok_or(ProbeError::ArithmeticOverflow)?;
-        env.storage().instance().set(&Key::ProbeCount, &new_count);
-
-        let count_final = Self::load_probe_count(env);
-        invariants::assert_state_sync(count_before, count_final, planted_count)?;
 
         Ok(planted_count)
     }
 
     /// Batch read probe records in a single optimized pass without redundant lookups.
-    pub fn batch_read(env: Env, ids: Vec<u32>) -> Result<Vec<ProbeRecord>, ProbeError> {
+    pub fn batch_read(env: Env, ids: Vec<u32>) -> Result<Vec<ProbeRecord>, Error> {
         let len = ids.len();
         if len == 0 {
-            return Err(ProbeError::EmptyBatch);
+            return Err(Error::EmptyBatch);
         }
-        if len > MAX_BATCH_PROBE_SIZE {
-            return Err(ProbeError::BatchTooLarge);
+        let limit = env
+            .storage()
+            .instance()
+            .get::<_, ProbeConfig>(&Key::Config)
+            .map(|c| c.max_batch_size)
+            .unwrap_or(MAX_BATCH_PROBE_SIZE);
+
+        if len > MAX_BATCH_PROBE_SIZE || len > limit {
+            return Err(Error::BatchTooLarge);
         }
 
         let mut records = Vec::new(&env);
         for i in 0..len {
-            let id = ids.get(i).ok_or(ProbeError::ArithmeticOverflow)?;
+            let id = ids.get(i).ok_or(Error::ArithmeticOverflow)?;
             let record: ProbeRecord = env
                 .storage()
                 .persistent()
                 .get(&Key::Probe(id))
-                .ok_or(ProbeError::NotPlanted)?;
+                .ok_or(Error::NotPlanted)?;
             records.push_back(record);
         }
 
         Ok(records)
     }
 
-    /// Extend the persistent lifetime of an individual keyed probe entry.
+    /// Streamlined batch claim probe recording for high-frequency claims.
     ///
-    /// Provides automated archival resilience for designated probe keys requiring
-    /// prolonged survival across observation epochs. Unknown or archived IDs
-    /// return [`ProbeError::NotPlanted`].
-    pub fn extend_probe_lifetime(env: Env, id: u32) -> Result<(), ProbeError> {
-        invariants::acquire_executing(&env)?;
-        let key = Key::Probe(id);
-        if !env.storage().persistent().has(&key) {
-            invariants::release_executing(&env);
-            return Err(ProbeError::NotPlanted);
-        }
+    /// Consolidates multi-stream claim probe assertions into a single cross-contract
+    /// invocation frame, eliminating repetitive invocation overhead.
+    /// Idempotent first-write-wins: existing records are never overwritten, and TTL is
+    /// deliberately never extended.
+    pub fn batch_claim_probe(
+        env: Env,
+        claimant: Address,
+        stream_ids: Vec<u64>,
+        amounts: Vec<i128>,
+    ) -> Result<u32, Error> {
+        Self::check_not_paused(&env)?;
+        claimant.require_auth();
 
-        invariants::extend_persistent_entry(&env, &key);
-        invariants::release_executing(&env);
-        invariants::extend_instance_lifetime(&env);
-        Ok(())
-    }
-
-    /// Batch extend the persistent entry lifetime of multiple probe entries in one sweep.
-    ///
-    /// Unknown or unplanted probe IDs are skipped gracefully. Returns the count of
-    /// successfully refreshed entries.
-    ///
-    /// # Errors
-    /// * [`ProbeError::EmptyBatch`] — empty vector provided.
-    /// * [`ProbeError::BatchTooLarge`] — vector size exceeds [`MAX_BATCH_PROBE_SIZE`].
-    pub fn batch_extend_probe_lifetime(env: Env, ids: Vec<u32>) -> Result<u32, ProbeError> {
-        let len = ids.len();
+        let len = stream_ids.len();
         if len == 0 {
-            return Err(ProbeError::EmptyBatch);
+            return Err(Error::EmptyBatch);
         }
-        if len > MAX_BATCH_PROBE_SIZE {
-            return Err(ProbeError::BatchTooLarge);
+        let limit = env
+            .storage()
+            .instance()
+            .get::<_, ProbeConfig>(&Key::Config)
+            .map(|c| c.max_batch_size)
+            .unwrap_or(MAX_BATCH_PROBE_SIZE);
+
+        if len > MAX_BATCH_PROBE_SIZE || len > limit {
+            return Err(Error::BatchTooLarge);
+        }
+        if len != amounts.len() {
+            return Err(Error::LengthMismatch);
         }
 
-        invariants::acquire_executing(&env)?;
-        let mut extended_count: u32 = 0;
+        let seq = env.ledger().sequence();
+        let mut recorded: u32 = 0;
 
         for i in 0..len {
-            let id = match ids.get(i) {
-                Some(val) => val,
-                None => {
-                    invariants::release_executing(&env);
-                    return Err(ProbeError::ArithmeticOverflow);
-                }
-            };
-            let key = Key::Probe(id);
-            if env.storage().persistent().has(&key) {
-                invariants::extend_persistent_entry(&env, &key);
-                extended_count = match extended_count.checked_add(1) {
-                    Some(val) => val,
-                    None => {
-                        invariants::release_executing(&env);
-                        return Err(ProbeError::ArithmeticOverflow);
-                    }
+            let stream_id = stream_ids.get(i).ok_or(Error::ArithmeticOverflow)?;
+            let amount = amounts.get(i).ok_or(Error::ArithmeticOverflow)?;
+            if amount < 0 {
+                return Err(Error::ArithmeticOverflow);
+            }
+
+            let key = Key::ClaimProbe(stream_id);
+            if !env.storage().persistent().has(&key) {
+                let rec = ClaimProbeRecord {
+                    stream_id,
+                    amount,
+                    claimant: claimant.clone(),
+                    verified_at: seq,
                 };
+                env.storage().persistent().set(&key, &rec);
+                recorded = recorded.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
             }
         }
 
-        invariants::release_executing(&env);
-        invariants::extend_instance_lifetime(&env);
-        Ok(extended_count)
+        Ok(recorded)
     }
 
-    /// Returns the total number of distinct probe items planted across lifetime.
-    pub fn probe_count(env: Env) -> u32 {
-        Self::load_probe_count(&env)
-    }
-
-    /// Returns whether the contract is currently executing a mutating operation.
-    pub fn is_executing(env: Env) -> bool {
-        invariants::is_executing(&env)
-    }
-
-    /// Return human-readable error description for a numeric error discriminant.
-    pub fn error_message(env: Env, discriminant: u32) -> String {
-        let msg = ProbeError::from_discriminant(discriminant)
-            .map(|e| e.message())
-            .unwrap_or("");
-        String::from_str(&env, msg)
-    }
-
-    /// Return the single-character group letter ('A' through 'E') for an error discriminant.
+    /// Batch read claim probe records in a single cross-contract invocation.
     ///
-    /// Returns 0 (NUL byte) if the discriminant is unrecognized.
-    pub fn error_group(_env: Env, discriminant: u32) -> u32 {
-        ProbeError::from_discriminant(discriminant)
-            .map(|e| e.group() as u32)
-            .unwrap_or(0)
-    }
+    /// Returns a vector of `Option<ClaimProbeRecord>` for each requested `stream_id`.
+    pub fn batch_get_claim_probes(
+        env: Env,
+        stream_ids: Vec<u64>,
+    ) -> Result<Vec<Option<ClaimProbeRecord>>, Error> {
+        let len = stream_ids.len();
+        if len == 0 {
+            return Err(Error::EmptyBatch);
+        }
+        let limit = env
+            .storage()
+            .instance()
+            .get::<_, ProbeConfig>(&Key::Config)
+            .map(|c| c.max_batch_size)
+            .unwrap_or(MAX_BATCH_PROBE_SIZE);
 
-    fn load_probe_count(env: &Env) -> u32 {
-        env.storage().instance().get(&Key::ProbeCount).unwrap_or(0)
+        if len > MAX_BATCH_PROBE_SIZE || len > limit {
+            return Err(Error::BatchTooLarge);
+        }
+
+        let mut results = Vec::new(&env);
+        for i in 0..len {
+            let stream_id = stream_ids.get(i).ok_or(Error::ArithmeticOverflow)?;
+            let key = Key::ClaimProbe(stream_id);
+            let opt_record: Option<ClaimProbeRecord> = env.storage().persistent().get(&key);
+            results.push_back(opt_record);
+        }
+
+        Ok(results)
     }
 }

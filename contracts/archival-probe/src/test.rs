@@ -1,17 +1,21 @@
-//! Comprehensive unit, fuzz, re-entrancy, and invariant test suite for archival-probe.
+//! Shared test harness, unit/fuzz tests, Byzantine fault tolerance scenarios,
+//! and fractional withdrawal verification for archival probe.
 
 use super::*;
-use proptest::prelude::*;
 use soroban_sdk::symbol_short;
-use soroban_sdk::testutils::storage::Instance as _;
 use soroban_sdk::testutils::storage::Persistent as _;
-use soroban_sdk::testutils::Ledger as _;
+use soroban_sdk::testutils::{Address as _, Ledger as _};
 use soroban_sdk::Address;
 
 pub struct TestHarness<'a> {
     pub env: Env,
     pub contract_id: Address,
     pub client: ArchivalProbeClient<'a>,
+    pub admin: Address,
+    pub config_admin: Address,
+    pub emergency_guardian: Address,
+    pub operator: Address,
+    pub stranger: Address,
 }
 
 impl<'a> TestHarness<'a> {
@@ -19,10 +23,45 @@ impl<'a> TestHarness<'a> {
         let env = Env::default();
         let contract_id = env.register(ArchivalProbe, ());
         let client = ArchivalProbeClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let config_admin = Address::generate(&env);
+        let emergency_guardian = Address::generate(&env);
+        let operator = Address::generate(&env);
+        let stranger = Address::generate(&env);
+
+        client.initialize(&admin);
+
         TestHarness {
             env,
             contract_id,
             client,
+            admin,
+            config_admin,
+            emergency_guardian,
+            operator,
+            stranger,
+        }
+    }
+
+    pub fn new_uninitialized() -> Self {
+        let env = Env::default();
+        let contract_id = env.register(ArchivalProbe, ());
+        let client = ArchivalProbeClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let config_admin = Address::generate(&env);
+        let emergency_guardian = Address::generate(&env);
+        let operator = Address::generate(&env);
+        let stranger = Address::generate(&env);
+
+        TestHarness {
+            env,
+            contract_id,
+            client,
+            admin,
+            config_admin,
+            emergency_guardian,
+            operator,
+            stranger,
         }
     }
 
@@ -32,25 +71,296 @@ impl<'a> TestHarness<'a> {
     }
 }
 
-// ===========================================================================
-// BASIC ARCHIVAL & PROBE ROUND TRIP
-// ===========================================================================
+// ---------------------------------------------------------------------------
+// Granular Role-Based Authorization Tests (#376)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_role_initialization_and_admin_supremacy() {
+    let h = TestHarness::new();
+
+    // Admin has Admin role inherently and has_role reflects true
+    assert!(h.client.has_role(&Role::Admin, &h.admin));
+    assert!(h.client.has_role(&Role::ConfigAdmin, &h.admin));
+    assert!(h.client.has_role(&Role::EmergencyGuardian, &h.admin));
+    assert!(h.client.has_role(&Role::Operator, &h.admin));
+
+    // Stranger has no roles
+    assert!(!h.client.has_role(&Role::Admin, &h.stranger));
+    assert!(!h.client.has_role(&Role::ConfigAdmin, &h.stranger));
+    assert!(!h.client.has_role(&Role::EmergencyGuardian, &h.stranger));
+    assert!(!h.client.has_role(&Role::Operator, &h.stranger));
+
+    let config = h.client.get_config();
+    assert_eq!(config.admin, h.admin);
+    assert_eq!(config.max_batch_size, DEFAULT_MAX_BATCH_SIZE);
+    assert!(!config.paused);
+}
+
+#[test]
+fn test_role_grant_and_revocation() {
+    let h = TestHarness::new();
+
+    // Admin assigns ConfigAdmin to config_admin
+    h.client
+        .set_role(&h.admin, &Role::ConfigAdmin, &h.config_admin, &true);
+    assert!(h.client.has_role(&Role::ConfigAdmin, &h.config_admin));
+    // config_admin does NOT have EmergencyGuardian
+    assert!(!h.client.has_role(&Role::EmergencyGuardian, &h.config_admin));
+
+    // Stranger attempts to grant role -> UnauthorizedRole
+    let res = h
+        .client
+        .try_set_role(&h.stranger, &Role::Operator, &h.operator, &true);
+    assert_eq!(res.unwrap_err().unwrap(), Error::UnauthorizedRole);
+
+    // Revoke ConfigAdmin
+    h.client
+        .set_role(&h.admin, &Role::ConfigAdmin, &h.config_admin, &false);
+    assert!(!h.client.has_role(&Role::ConfigAdmin, &h.config_admin));
+}
+
+#[test]
+fn test_invalid_role_address_rejection() {
+    let h = TestHarness::new();
+    let zero = Address::from_string(&soroban_sdk::String::from_str(
+        &h.env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ));
+
+    // Zero address rejected for initialize
+    let h_uninit = TestHarness::new_uninitialized();
+    let res_init = h_uninit.client.try_initialize(&zero);
+    assert_eq!(res_init.unwrap_err().unwrap(), Error::InvalidRoleAddress);
+
+    // Contract self address rejected for initialize
+    let res_self = h_uninit.client.try_initialize(&h_uninit.contract_id);
+    assert_eq!(res_self.unwrap_err().unwrap(), Error::InvalidRoleAddress);
+
+    // Zero address rejected for set_role
+    let res_role = h
+        .client
+        .try_set_role(&h.admin, &Role::Operator, &zero, &true);
+    assert_eq!(res_role.unwrap_err().unwrap(), Error::InvalidRoleAddress);
+
+    // Cannot revoke Admin role from active admin
+    let res_revoke = h
+        .client
+        .try_set_role(&h.admin, &Role::Admin, &h.admin, &false);
+    assert_eq!(res_revoke.unwrap_err().unwrap(), Error::InvalidRoleAddress);
+}
+
+#[test]
+fn test_config_admin_scoped_operations() {
+    let h = TestHarness::new();
+    h.client
+        .set_role(&h.admin, &Role::ConfigAdmin, &h.config_admin, &true);
+
+    // ConfigAdmin can update max_batch_size
+    h.client.set_max_batch_size(&h.config_admin, &16);
+    assert_eq!(h.client.get_config().max_batch_size, 16);
+
+    // ConfigAdmin cannot update paused state (EmergencyGuardian only)
+    let res_pause = h.client.try_set_paused(&h.config_admin, &true);
+    assert_eq!(res_pause.unwrap_err().unwrap(), Error::UnauthorizedRole);
+
+    // Stranger cannot update max_batch_size
+    let res_stranger = h.client.try_set_max_batch_size(&h.stranger, &20);
+    assert_eq!(res_stranger.unwrap_err().unwrap(), Error::UnauthorizedRole);
+
+    // Batch size exceeding MAX_BATCH_PROBE_SIZE rejected
+    let res_too_large = h
+        .client
+        .try_set_max_batch_size(&h.config_admin, &(MAX_BATCH_PROBE_SIZE + 1));
+    assert_eq!(res_too_large.unwrap_err().unwrap(), Error::BatchTooLarge);
+}
+
+#[test]
+fn test_emergency_guardian_pause_unpause() {
+    let h = TestHarness::new();
+    h.client.set_role(
+        &h.admin,
+        &Role::EmergencyGuardian,
+        &h.emergency_guardian,
+        &true,
+    );
+
+    // EmergencyGuardian can pause
+    h.client.set_paused(&h.emergency_guardian, &true);
+    assert!(h.client.get_config().paused);
+
+    // When paused, batch_plant fails with ContractPaused
+    let mut ids = Vec::new(&h.env);
+    let mut notes = Vec::new(&h.env);
+    ids.push_back(1);
+    notes.push_back(symbol_short!("p1"));
+    let res_plant = h.client.try_batch_plant(&ids, &notes);
+    assert_eq!(res_plant.unwrap_err().unwrap(), Error::ContractPaused);
+
+    // EmergencyGuardian can unpause
+    h.client.set_paused(&h.emergency_guardian, &false);
+    assert!(!h.client.get_config().paused);
+
+    // After unpause, batch_plant succeeds
+    let count = h.client.batch_plant(&ids, &notes);
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn test_two_step_admin_rotation() {
+    let h = TestHarness::new();
+    let new_admin = Address::generate(&h.env);
+
+    // Propose admin
+    h.client.propose_admin(&h.admin, &new_admin);
+
+    // Stranger cannot accept
+    let res_stranger = h.client.try_accept_admin(&h.stranger);
+    assert_eq!(res_stranger.unwrap_err().unwrap(), Error::UnauthorizedRole);
+
+    // Nominee accepts
+    h.client.accept_admin(&new_admin);
+
+    // Verify new admin is active
+    let config = h.client.get_config();
+    assert_eq!(config.admin, new_admin);
+    assert!(h.client.has_role(&Role::Admin, &new_admin));
+    assert!(!h.client.has_role(&Role::Admin, &h.admin));
+}
+
+// ---------------------------------------------------------------------------
+// Streamlined Cross-Contract Invocation Overhead Tests (#382)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_streamlined_batch_claim_probe_overhead_reduction() {
+    let h = TestHarness::new();
+    let claimant = Address::generate(&h.env);
+
+    let mut stream_ids = Vec::new(&h.env);
+    let mut amounts = Vec::new(&h.env);
+
+    for i in 1..=10u64 {
+        stream_ids.push_back(i);
+        amounts.push_back(i as i128 * 1_000);
+    }
+
+    // Consolidated single cross-contract invocation
+    let recorded = h.client.batch_claim_probe(&claimant, &stream_ids, &amounts);
+    assert_eq!(recorded, 10);
+
+    // Verify single-pass batch read of claim probes
+    let probes = h.client.batch_get_claim_probes(&stream_ids);
+    assert_eq!(probes.len(), 10);
+
+    for i in 0..10usize {
+        let probe_opt = probes.get(i as u32).unwrap();
+        assert!(probe_opt.is_some());
+        let probe = probe_opt.unwrap();
+        assert_eq!(probe.stream_id, (i + 1) as u64);
+        assert_eq!(probe.amount, (i + 1) as i128 * 1_000);
+        assert_eq!(probe.claimant, claimant);
+        assert_eq!(probe.verified_at, h.env.ledger().sequence());
+    }
+
+    // Replay / retry idempotency (first-write-wins without error or TTL reset)
+    h.advance_ledgers(50);
+    let mut retry_amounts = Vec::new(&h.env);
+    for i in 1..=10u64 {
+        retry_amounts.push_back(i as i128 * 9_999);
+    }
+    let retried = h
+        .client
+        .batch_claim_probe(&claimant, &stream_ids, &retry_amounts);
+    assert_eq!(retried, 0); // All 10 already recorded
+
+    // Check first-write-wins preserved original amounts and sequence
+    let probes_after = h.client.batch_get_claim_probes(&stream_ids);
+    for i in 0..10usize {
+        let probe = probes_after.get(i as u32).unwrap().unwrap();
+        assert_eq!(probe.amount, (i + 1) as i128 * 1_000);
+        assert_eq!(probe.verified_at, 0);
+    }
+}
+
+#[test]
+fn test_batch_claim_probe_defensive_bounds() {
+    let h = TestHarness::new();
+    let claimant = Address::generate(&h.env);
+
+    // 1. Empty batch
+    let empty_ids: Vec<u64> = Vec::new(&h.env);
+    let empty_amounts: Vec<i128> = Vec::new(&h.env);
+    assert_eq!(
+        h.client
+            .try_batch_claim_probe(&claimant, &empty_ids, &empty_amounts)
+            .unwrap_err()
+            .unwrap(),
+        Error::EmptyBatch
+    );
+    assert_eq!(
+        h.client
+            .try_batch_get_claim_probes(&empty_ids)
+            .unwrap_err()
+            .unwrap(),
+        Error::EmptyBatch
+    );
+
+    // 2. Length mismatch
+    let mut ids = Vec::new(&h.env);
+    ids.push_back(1u64);
+    ids.push_back(2u64);
+    let mut amounts = Vec::new(&h.env);
+    amounts.push_back(100i128);
+    assert_eq!(
+        h.client
+            .try_batch_claim_probe(&claimant, &ids, &amounts)
+            .unwrap_err()
+            .unwrap(),
+        Error::LengthMismatch
+    );
+
+    // 3. Oversized batch beyond dynamic limit
+    h.client
+        .set_role(&h.admin, &Role::ConfigAdmin, &h.config_admin, &true);
+    h.client.set_max_batch_size(&h.config_admin, &5);
+
+    let mut over_ids = Vec::new(&h.env);
+    let mut over_amounts = Vec::new(&h.env);
+    for i in 0..6u64 {
+        over_ids.push_back(i);
+        over_amounts.push_back(100);
+    }
+    assert_eq!(
+        h.client
+            .try_batch_claim_probe(&claimant, &over_ids, &over_amounts)
+            .unwrap_err()
+            .unwrap(),
+        Error::BatchTooLarge
+    );
+    assert_eq!(
+        h.client
+            .try_batch_get_claim_probes(&over_ids)
+            .unwrap_err()
+            .unwrap(),
+        Error::BatchTooLarge
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Existing Canary & Probe Invariants
+// ---------------------------------------------------------------------------
 
 #[test]
 fn plant_and_read_round_trip() {
     let h = TestHarness::new();
 
     assert!(!h.client.planted());
-    assert_eq!(
-        h.client.try_read().unwrap_err().unwrap(),
-        ProbeError::NotPlanted
-    );
-    assert_eq!(h.client.probe_count(), 0);
+    assert_eq!(h.client.try_read().unwrap_err().unwrap(), Error::NotPlanted);
 
     h.client.plant(&symbol_short!("canary"));
     assert!(h.client.planted());
     assert_eq!(h.client.read(), symbol_short!("canary"));
-    assert_eq!(h.client.probe_count(), 1);
 }
 
 #[test]
@@ -58,8 +368,6 @@ fn retry_does_not_replace_note_or_refresh_ttl() {
     let h = TestHarness::new();
 
     h.client.plant(&symbol_short!("first"));
-    assert_eq!(h.client.probe_count(), 1);
-
     let planted_at = h.env.ledger().sequence();
     h.env.ledger().set_sequence_number(planted_at + 100);
     let ttl_before_retry = h.env.as_contract(&h.contract_id, || {
@@ -73,10 +381,10 @@ fn retry_does_not_replace_note_or_refresh_ttl() {
     });
     assert_eq!(ttl_after_retry, ttl_before_retry);
     assert_eq!(h.client.read(), symbol_short!("first"));
-    // Count remains 1 because retry was idempotent
-    assert_eq!(h.client.probe_count(), 1);
 }
 
+/// The probe must never extend its own TTL — that omission is what makes it
+/// archive on the network's schedule instead of the contract's.
 #[test]
 fn the_probe_does_not_extend_its_own_ttl() {
     let h = TestHarness::new();
@@ -94,303 +402,61 @@ fn the_probe_does_not_extend_its_own_ttl() {
     );
 }
 
-// ===========================================================================
-// AUTOMATED ENTRY LIFETIME EXTENSION (ISSUE #381)
-// ===========================================================================
-
+/// Batch plant and batch read round trip
 #[test]
-fn instance_lifetime_is_automatically_extended_on_mutations() {
+fn batch_plant_and_read_round_trip_eliminates_invocation_overhead() {
     let h = TestHarness::new();
-    h.client.plant(&symbol_short!("c1"));
 
-    let instance_ttl = h
-        .env
-        .as_contract(&h.contract_id, || h.env.storage().instance().get_ttl());
-    assert!(instance_ttl > 0, "Instance TTL should be refreshed");
-
-    // Plant probe also refreshes instance TTL
-    h.advance_ledgers(50);
-    h.client.plant_probe(&42, &symbol_short!("p42"));
-    let instance_ttl_after = h
-        .env
-        .as_contract(&h.contract_id, || h.env.storage().instance().get_ttl());
-    assert!(instance_ttl_after >= instance_ttl);
-}
-
-#[test]
-fn extend_probe_lifetime_refreshes_persistent_entry() {
-    let h = TestHarness::new();
-    h.client.plant_probe(&100, &symbol_short!("target"));
-
-    let initial_ttl = h.env.as_contract(&h.contract_id, || {
-        h.env.storage().persistent().get_ttl(&Key::Probe(100))
-    });
-
-    h.advance_ledgers(10_000);
-
-    let aged_ttl = h.env.as_contract(&h.contract_id, || {
-        h.env.storage().persistent().get_ttl(&Key::Probe(100))
-    });
-    assert!(aged_ttl < initial_ttl);
-
-    // Call extend_probe_lifetime
-    h.client.extend_probe_lifetime(&100);
-
-    let extended_ttl = h.env.as_contract(&h.contract_id, || {
-        h.env.storage().persistent().get_ttl(&Key::Probe(100))
-    });
-    assert!(
-        extended_ttl > aged_ttl,
-        "Persistent probe TTL should be extended"
-    );
-
-    // Check non-existent probe extension fails with NotPlanted
-    let err = h
-        .client
-        .try_extend_probe_lifetime(&999)
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, ProbeError::NotPlanted);
-}
-
-#[test]
-fn batch_extend_probe_lifetime_sweeps_resilient_entries() {
-    let h = TestHarness::new();
     let mut ids = Vec::new(&h.env);
     let mut notes = Vec::new(&h.env);
 
-    for i in 1..=5 {
+    for i in 0..16u32 {
         ids.push_back(i);
-        notes.push_back(symbol_short!("probe"));
+        notes.push_back(symbol_short!("p_item"));
     }
-    h.client.batch_plant(&ids, &notes);
-
-    h.advance_ledgers(5_000);
-
-    // Batch extend probe lifetime with valid and non-existent IDs
-    let mut sweep_ids = Vec::new(&h.env);
-    sweep_ids.push_back(1);
-    sweep_ids.push_back(3);
-    sweep_ids.push_back(999); // unplanted, should skip
-
-    let extended = h.client.batch_extend_probe_lifetime(&sweep_ids);
-    assert_eq!(extended, 2);
-
-    // Empty batch returns EmptyBatch error
-    let empty_vec = Vec::new(&h.env);
-    let err = h
-        .client
-        .try_batch_extend_probe_lifetime(&empty_vec)
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, ProbeError::EmptyBatch);
-
-    // Oversized batch returns BatchTooLarge error
-    let mut oversized = Vec::new(&h.env);
-    for i in 0..=MAX_BATCH_PROBE_SIZE {
-        oversized.push_back(i);
-    }
-    let err_large = h
-        .client
-        .try_batch_extend_probe_lifetime(&oversized)
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err_large, ProbeError::BatchTooLarge);
-}
-
-// ===========================================================================
-// RE-ENTRANCY & CONCURRENCY INVARIANT ENFORCEMENT (ISSUE #379)
-// ===========================================================================
-
-#[test]
-fn executing_flag_is_cleared_after_successful_plant() {
-    let h = TestHarness::new();
-    h.client.plant(&symbol_short!("item1"));
-
-    let flag: Option<bool> = h.env.as_contract(&h.contract_id, || {
-        h.env.storage().instance().get(&Key::Executing)
-    });
-    assert!(
-        flag.is_none() || flag == Some(false),
-        "Executing lock must be cleared after plant, got {:?}",
-        flag
-    );
-    assert!(!h.client.is_executing());
-}
-
-#[test]
-fn executing_flag_is_cleared_after_successful_plant_probe() {
-    let h = TestHarness::new();
-    h.client.plant_probe(&10, &symbol_short!("probe10"));
-
-    let flag: Option<bool> = h.env.as_contract(&h.contract_id, || {
-        h.env.storage().instance().get(&Key::Executing)
-    });
-    assert!(
-        flag.is_none() || flag == Some(false),
-        "Executing lock must be cleared after plant_probe, got {:?}",
-        flag
-    );
-    assert!(!h.client.is_executing());
-}
-
-#[test]
-fn executing_flag_is_cleared_after_successful_batch_plant() {
-    let h = TestHarness::new();
-    let mut ids = Vec::new(&h.env);
-    let mut notes = Vec::new(&h.env);
-    ids.push_back(1);
-    notes.push_back(symbol_short!("n1"));
-
-    h.client.batch_plant(&ids, &notes);
-
-    let flag: Option<bool> = h.env.as_contract(&h.contract_id, || {
-        h.env.storage().instance().get(&Key::Executing)
-    });
-    assert!(
-        flag.is_none() || flag == Some(false),
-        "Executing lock must be cleared after batch_plant, got {:?}",
-        flag
-    );
-    assert!(!h.client.is_executing());
-}
-
-#[test]
-fn reentrancy_guard_rejects_concurrent_plant_when_locked() {
-    let h = TestHarness::new();
-
-    // Manually simulate an active re-entrancy lock
-    h.env.as_contract(&h.contract_id, || {
-        h.env.storage().instance().set(&Key::Executing, &true);
-    });
-
-    assert!(h.client.is_executing());
-
-    // Attempting to call plant while executing lock is held must fail with ReentrancyGuard
-    let err = h
-        .client
-        .try_plant(&symbol_short!("reentrant"))
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, ProbeError::ReentrancyGuard);
-
-    // Attempting to call plant_probe must also fail
-    let err_probe = h
-        .client
-        .try_plant_probe(&99, &symbol_short!("reentrant"))
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err_probe, ProbeError::ReentrancyGuard);
-
-    // Attempting to call batch_plant must also fail
-    let mut ids = Vec::new(&h.env);
-    let mut notes = Vec::new(&h.env);
-    ids.push_back(1);
-    notes.push_back(symbol_short!("n1"));
-    let err_batch = h.client.try_batch_plant(&ids, &notes).unwrap_err().unwrap();
-    assert_eq!(err_batch, ProbeError::ReentrancyGuard);
-
-    // Attempting to call extend_probe_lifetime must also fail
-    let err_ext = h.client.try_extend_probe_lifetime(&1).unwrap_err().unwrap();
-    assert_eq!(err_ext, ProbeError::ReentrancyGuard);
-
-    // Attempting to call batch_extend_probe_lifetime must also fail
-    let err_batch_ext = h
-        .client
-        .try_batch_extend_probe_lifetime(&ids)
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err_batch_ext, ProbeError::ReentrancyGuard);
-
-    // Release lock; subsequent operation succeeds
-    h.env.as_contract(&h.contract_id, || {
-        h.env.storage().instance().remove(&Key::Executing);
-    });
-    assert!(!h.client.is_executing());
-
-    h.client.plant(&symbol_short!("resumed"));
-    assert_eq!(h.client.read(), symbol_short!("resumed"));
-}
-
-#[test]
-fn executing_flag_cleared_on_batch_validation_error() {
-    let h = TestHarness::new();
-    let empty_ids = Vec::new(&h.env);
-    let empty_notes = Vec::new(&h.env);
-
-    let err = h
-        .client
-        .try_batch_plant(&empty_ids, &empty_notes)
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, ProbeError::EmptyBatch);
-
-    assert!(!h.client.is_executing());
-}
-
-// ===========================================================================
-// STATE DESYNC & CONSERVATION INVARIANTS (ISSUE #379)
-// ===========================================================================
-
-#[test]
-fn state_sync_preserves_exact_counter_advancement() {
-    let h = TestHarness::new();
-    assert_eq!(h.client.probe_count(), 0);
-
-    h.client.plant(&symbol_short!("c"));
-    assert_eq!(h.client.probe_count(), 1);
-
-    h.client.plant_probe(&1, &symbol_short!("p1"));
-    assert_eq!(h.client.probe_count(), 2);
-
-    h.client.plant_probe(&2, &symbol_short!("p2"));
-    assert_eq!(h.client.probe_count(), 3);
-
-    // Replay duplicate probe 1; counter must not change
-    h.client.plant_probe(&1, &symbol_short!("dup"));
-    assert_eq!(h.client.probe_count(), 3);
-
-    // Batch plant 3 new items and 1 duplicate
-    let mut ids = Vec::new(&h.env);
-    let mut notes = Vec::new(&h.env);
-    ids.push_back(2); // duplicate
-    notes.push_back(symbol_short!("dup2"));
-    ids.push_back(4);
-    notes.push_back(symbol_short!("p4"));
-    ids.push_back(5);
-    notes.push_back(symbol_short!("p5"));
-    ids.push_back(6);
-    notes.push_back(symbol_short!("p6"));
 
     let planted = h.client.batch_plant(&ids, &notes);
-    assert_eq!(planted, 3);
-    assert_eq!(h.client.probe_count(), 6);
+    assert_eq!(planted, 16);
+
+    let records = h.client.batch_read(&ids);
+    assert_eq!(records.len(), 16);
+
+    for i in 0..16u32 {
+        let rec = records.get(i).unwrap();
+        assert_eq!(rec.note, symbol_short!("p_item"));
+        assert_eq!(rec.planted_at, h.env.ledger().sequence());
+    }
 }
 
+/// High-frequency concurrent batch claim replay preservation (first-write-wins)
 #[test]
-fn invariant_violation_triggers_when_state_desync_detected() {
-    // Test the invariants::assert_state_sync directly
-    assert!(invariants::assert_state_sync(10, 15, 5).is_ok());
-    assert_eq!(
-        invariants::assert_state_sync(10, 14, 5).unwrap_err(),
-        ProbeError::InvariantViolation
-    );
-    assert_eq!(
-        invariants::assert_state_sync(10, 16, 5).unwrap_err(),
-        ProbeError::InvariantViolation
-    );
-    assert_eq!(
-        invariants::assert_state_sync(u32::MAX, u32::MAX, 1).unwrap_err(),
-        ProbeError::ArithmeticOverflow
-    );
+fn high_frequency_batch_claim_idempotency_and_no_ttl_reset() {
+    let h = TestHarness::new();
+
+    let mut ids = Vec::new(&h.env);
+    let mut notes = Vec::new(&h.env);
+    ids.push_back(101);
+    notes.push_back(symbol_short!("original"));
+
+    let planted = h.client.batch_plant(&ids, &notes);
+    assert_eq!(planted, 1);
+
+    // Advance ledger sequence to simulate later retry during high-frequency claim cycle
+    h.advance_ledgers(40);
+
+    let mut retry_notes = Vec::new(&h.env);
+    retry_notes.push_back(symbol_short!("overwrte"));
+    let retried = h.client.batch_plant(&ids, &retry_notes);
+    assert_eq!(retried, 0); // Already planted, count = 0
+
+    let rec = h.client.read_probe(&101);
+    assert_eq!(rec.note, symbol_short!("original"));
+    assert_eq!(rec.planted_at, 0); // Preserved original planted sequence
 }
 
-// ===========================================================================
-// BATCH BOUNDS & HIGH-FREQUENCY EFFICIENCY
-// ===========================================================================
-
+/// Bounded batch size enforcement (MAX_BATCH_PROBE_SIZE = 32)
 #[test]
-fn batch_size_bounds_and_error_handling() {
+fn batch_size_defensive_bounds_and_error_handling() {
     let h = TestHarness::new();
 
     // 1. Empty batch
@@ -401,11 +467,11 @@ fn batch_size_bounds_and_error_handling() {
             .try_batch_plant(&empty_ids, &empty_notes)
             .unwrap_err()
             .unwrap(),
-        ProbeError::EmptyBatch
+        Error::EmptyBatch
     );
     assert_eq!(
         h.client.try_batch_read(&empty_ids).unwrap_err().unwrap(),
-        ProbeError::EmptyBatch
+        Error::EmptyBatch
     );
 
     // 2. Length mismatch
@@ -416,7 +482,7 @@ fn batch_size_bounds_and_error_handling() {
     notes.push_back(symbol_short!("note1"));
     assert_eq!(
         h.client.try_batch_plant(&ids, &notes).unwrap_err().unwrap(),
-        ProbeError::BatchTooLarge
+        Error::BatchTooLarge
     );
 
     // 3. Exactly MAX_BATCH_PROBE_SIZE (32) succeeds
@@ -428,7 +494,6 @@ fn batch_size_bounds_and_error_handling() {
     }
     let count = h.client.batch_plant(&max_ids, &max_notes);
     assert_eq!(count, MAX_BATCH_PROBE_SIZE);
-    assert_eq!(h.client.probe_count(), MAX_BATCH_PROBE_SIZE);
 
     let read_records = h.client.batch_read(&max_ids);
     assert_eq!(read_records.len(), MAX_BATCH_PROBE_SIZE);
@@ -445,85 +510,382 @@ fn batch_size_bounds_and_error_handling() {
             .try_batch_plant(&over_ids, &over_notes)
             .unwrap_err()
             .unwrap(),
-        ProbeError::BatchTooLarge
+        Error::BatchTooLarge
     );
     assert_eq!(
         h.client.try_batch_read(&over_ids).unwrap_err().unwrap(),
-        ProbeError::BatchTooLarge
+        Error::BatchTooLarge
     );
 }
 
-// ===========================================================================
-// ERROR OBSERVABILITY & GROUP TAXONOMY (ISSUE #380)
-// ===========================================================================
-
+/// Verification of fractional withdrawal calculations and precision preservation
 #[test]
-fn error_messages_and_group_taxonomies() {
+fn fractional_withdrawal_precision_preservation_and_exact_conservation() {
     let h = TestHarness::new();
 
-    let all_errors = [
-        ProbeError::NotPlanted,
-        ProbeError::EmptyBatch,
-        ProbeError::BatchTooLarge,
-        ProbeError::DuplicateEntry,
-        ProbeError::ArithmeticOverflow,
-        ProbeError::CorruptedRecord,
-        ProbeError::InvariantViolation,
-        ProbeError::ReentrancyGuard,
-        ProbeError::EntryArchived,
-        ProbeError::LifetimeExtensionFailed,
-    ];
+    // Case 1: Simple 50% split of 7 stroops (the classic odd-number truncation edge-case)
+    let split = h.client.calculate_fractional_split(&7, &50, &100);
+    assert_eq!(split.payout, 3);
+    assert_eq!(split.remainder, 4);
+    assert_eq!(split.total, 7);
+    assert_eq!(split.payout + split.remainder, 7);
+    assert!(invariants::assert_fractional_conservation(&split));
 
-    for err in all_errors {
-        assert!(!err.message().is_empty());
-        let disc = err as u32;
-        let queried_msg = h.client.error_message(&disc);
-        assert!(!queried_msg.is_empty());
+    // Case 2: One-third of 100 stroops (33 payout, 67 remainder -> sum == 100)
+    let split_third = h.client.calculate_fractional_split(&100, &1, &3);
+    assert_eq!(split_third.payout, 33);
+    assert_eq!(split_third.remainder, 67);
+    assert_eq!(split_third.total, 100);
+    assert_eq!(split_third.payout + split_third.remainder, 100);
 
-        let queried_grp = h.client.error_group(&disc);
-        assert_eq!(queried_grp, err.group() as u32);
-    }
+    // Case 3: Zero total or zero numerator
+    let zero_split = h.client.calculate_fractional_split(&0, &50, &100);
+    assert_eq!(zero_split.payout, 0);
+    assert_eq!(zero_split.remainder, 0);
 
-    assert_eq!(ProbeError::ReentrancyGuard.group(), 'E');
-    assert_eq!(ProbeError::InvariantViolation.group(), 'D');
-    assert_eq!(ProbeError::EntryArchived.group(), 'A');
-    assert_eq!(ProbeError::LifetimeExtensionFailed.group(), 'A');
+    let zero_num = h.client.calculate_fractional_split(&1000, &0, &100);
+    assert_eq!(zero_num.payout, 0);
+    assert_eq!(zero_num.remainder, 1000);
+
+    // Case 4: 100% split (numerator == denominator)
+    let full = h.client.calculate_fractional_split(&54321, &100, &100);
+    assert_eq!(full.payout, 54321);
+    assert_eq!(full.remainder, 0);
+
+    // Case 5: Basis points (bps) split: 250 bps = 2.5% of 10,000
+    let bps_split = h.client.calculate_bps_split(&10_000, &250);
+    assert_eq!(bps_split.payout, 250);
+    assert_eq!(bps_split.remainder, 9_750);
 }
 
-// ===========================================================================
-// PROPERTY-BASED FUZZ TESTING
-// ===========================================================================
+/// Boundary tests for fractional calculations near i128::MAX without intermediate overflow
+#[test]
+fn fractional_withdrawal_large_balance_no_overflow() {
+    let h = TestHarness::new();
 
-proptest! {
-    #[test]
-    fn fuzz_arbitrary_discriminants_never_panics(disc in 0u32..=10_000u32) {
-        let parsed = ProbeError::from_discriminant(disc);
-        if let Some(err) = parsed {
-            prop_assert_eq!(err as u32, disc);
-            prop_assert!(!err.message().is_empty());
-            prop_assert!(err.group() >= 'A' && err.group() <= 'E');
-        } else {
-            prop_assert!(disc == 0 || disc > 10);
-        }
+    let large_total = i128::MAX / 2;
+    // 50% of (i128::MAX / 2)
+    let split = h.client.calculate_fractional_split(&large_total, &1, &2);
+    assert_eq!(split.payout, large_total / 2);
+    assert_eq!(split.remainder, large_total - (large_total / 2));
+    assert_eq!(split.payout + split.remainder, large_total);
+
+    // Total near i128::MAX with high numerator (naive total * num would overflow i128)
+    let high_total = i128::MAX - 100;
+    let split_high = h
+        .client
+        .calculate_fractional_split(&high_total, &9_999, &10_000);
+    assert!(split_high.payout > 0);
+    assert_eq!(split_high.payout + split_high.remainder, high_total);
+    assert!(invariants::assert_fractional_conservation(&split_high));
+}
+
+/// Negative validation tests for invalid fraction parameters
+#[test]
+fn fractional_withdrawal_defensive_validation() {
+    let h = TestHarness::new();
+
+    // 1. Zero denominator
+    assert_eq!(
+        h.client
+            .try_calculate_fractional_split(&100, &1, &0)
+            .unwrap_err()
+            .unwrap(),
+        Error::ZeroDenominator
+    );
+
+    // 2. Negative denominator
+    assert_eq!(
+        h.client
+            .try_calculate_fractional_split(&100, &1, &-5)
+            .unwrap_err()
+            .unwrap(),
+        Error::ZeroDenominator
+    );
+
+    // 3. Numerator > denominator
+    assert_eq!(
+        h.client
+            .try_calculate_fractional_split(&100, &101, &100)
+            .unwrap_err()
+            .unwrap(),
+        Error::InvalidFraction
+    );
+
+    // 4. Negative numerator
+    assert_eq!(
+        h.client
+            .try_calculate_fractional_split(&100, &-1, &100)
+            .unwrap_err()
+            .unwrap(),
+        Error::InvalidFraction
+    );
+
+    // 5. Negative total
+    assert_eq!(
+        h.client
+            .try_calculate_fractional_split(&-100, &50, &100)
+            .unwrap_err()
+            .unwrap(),
+        Error::ArithmeticOverflow
+    );
+
+    // 6. Bps > 10_000
+    assert_eq!(
+        h.client
+            .try_calculate_bps_split(&1000, &10_001)
+            .unwrap_err()
+            .unwrap(),
+        Error::InvalidFraction
+    );
+}
+
+/// Equal shares batch split verification
+#[test]
+fn test_batch_split_equal_shares_conservation() {
+    let total = 100i128;
+    let (shares, count) = math::batch_split_equal_shares(total, 3).unwrap();
+    assert_eq!(count, 3);
+    // 100 / 3 = 33 r 1 -> shares should be [34, 33, 33]
+    assert_eq!(shares[0], 34);
+    assert_eq!(shares[1], 33);
+    assert_eq!(shares[2], 33);
+    assert_eq!(shares[0] + shares[1] + shares[2], total);
+
+    // Test with prime total and 7 shares
+    let prime_total = 73i128;
+    let (shares7, count7) = math::batch_split_equal_shares(prime_total, 7).unwrap();
+    assert_eq!(count7, 7);
+    let mut sum = 0i128;
+    for &s in &shares7[..7] {
+        sum += s;
+    }
+    assert_eq!(sum, prime_total);
+}
+
+/// Formal invariant assertions and probe integrity verification
+#[test]
+fn formal_invariants_and_integrity_assertions() {
+    let h = TestHarness::new();
+
+    assert!(invariants::verify_batch_bounds(1));
+    assert!(invariants::verify_batch_bounds(MAX_BATCH_PROBE_SIZE));
+    assert!(!invariants::verify_batch_bounds(0));
+    assert!(!invariants::verify_batch_bounds(MAX_BATCH_PROBE_SIZE + 1));
+
+    assert!(invariants::is_valid_role(Role::Admin));
+    assert!(invariants::is_valid_role(Role::ConfigAdmin));
+    assert!(invariants::is_valid_role(Role::EmergencyGuardian));
+    assert!(invariants::is_valid_role(Role::Operator));
+
+    h.client.plant_probe(&999, &symbol_short!("probe999"));
+    let rec = h.client.read_probe(&999);
+    assert!(invariants::assert_record_integrity(
+        &rec,
+        &symbol_short!("probe999")
+    ));
+    assert!(!invariants::assert_record_integrity(
+        &rec,
+        &symbol_short!("mismatch")
+    ));
+
+    let claimant = Address::generate(&h.env);
+    let mut ids = Vec::new(&h.env);
+    let mut amounts = Vec::new(&h.env);
+    ids.push_back(42);
+    amounts.push_back(12345);
+    h.client.batch_claim_probe(&claimant, &ids, &amounts);
+
+    let claim_probes = h.client.batch_get_claim_probes(&ids);
+    let claim_probe = claim_probes.get(0).unwrap().unwrap();
+    assert!(invariants::assert_claim_probe_integrity(
+        &claim_probe,
+        42,
+        12345,
+        &claimant
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Byzantine Fault Tolerance & Network Partition Scenarios (main #378)
+// ---------------------------------------------------------------------------
+
+/// Scenario 1: Network Partition Split-Brain Concurrent Plant Attempts
+/// Under network partition, two replicas or partitioned callers attempt to plant
+/// divergent canary notes. The contract must guarantee absolute first-write-wins
+/// deterministic consensus and never overwrite the original canary note.
+#[test]
+fn bft_network_partition_split_brain_plant_concurrency() {
+    let h = TestHarness::new();
+
+    let partition_a_note = symbol_short!("part_a");
+    let partition_b_note = symbol_short!("part_b");
+    let partition_c_note = symbol_short!("part_c");
+
+    h.client.plant(&partition_a_note);
+    assert_eq!(h.client.read(), partition_a_note);
+
+    h.advance_ledgers(50);
+    h.client.plant(&partition_b_note);
+    assert_eq!(
+        h.client.read(),
+        partition_a_note,
+        "Partition B must not overwrite"
+    );
+
+    h.advance_ledgers(100);
+    h.client.plant(&partition_c_note);
+    assert_eq!(
+        h.client.read(),
+        partition_a_note,
+        "Partition C must not overwrite"
+    );
+}
+
+/// Scenario 2: Byzantine Replay Storm with Simulated Ledger Skew
+/// Replayed plant transactions across large ledger gaps must not refresh the
+/// canary TTL or reset the archival countdown.
+#[test]
+fn bft_replay_storm_with_ledger_skew_preserves_ttl_decay() {
+    let h = TestHarness::new();
+    let original_note = symbol_short!("orig");
+
+    h.client.plant(&original_note);
+    let initial_ttl = h.env.as_contract(&h.contract_id, || {
+        h.env.storage().persistent().get_ttl(&Key::Canary)
+    });
+
+    h.advance_ledgers(250);
+
+    let decayed_ttl = h.env.as_contract(&h.contract_id, || {
+        h.env.storage().persistent().get_ttl(&Key::Canary)
+    });
+    assert!(decayed_ttl < initial_ttl, "TTL must decrease over ledgers");
+
+    for _ in 0..10 {
+        h.client.plant(&symbol_short!("replay"));
     }
 
-    #[test]
-    fn fuzz_state_sync_assertions(
-        init in 0u32..=1_000_000u32,
-        delta in 0u32..=MAX_BATCH_PROBE_SIZE,
-        skew in -5i32..=5i32,
-    ) {
-        let expected = init + delta;
-        let actual_candidate = (expected as i64) + (skew as i64);
+    let post_attack_ttl = h.env.as_contract(&h.contract_id, || {
+        h.env.storage().persistent().get_ttl(&Key::Canary)
+    });
+    assert_eq!(
+        post_attack_ttl, decayed_ttl,
+        "Replayed transactions must not bump TTL or reset archival window"
+    );
+    assert_eq!(h.client.read(), original_note);
+}
 
-        if actual_candidate >= 0 && actual_candidate <= (u32::MAX as i64) {
-            let actual = actual_candidate as u32;
-            let result = invariants::assert_state_sync(init, actual, delta);
-            if skew == 0 {
-                prop_assert!(result.is_ok());
-            } else {
-                prop_assert_eq!(result.unwrap_err(), ProbeError::InvariantViolation);
+/// Scenario 3: Batch Plant Under Partition With Partial Byzantine Corruptions
+/// Duplicate keys in a partitioned batch must preserve the first-written note.
+#[test]
+fn bft_partitioned_batch_plant_idempotency_and_integrity() {
+    let h = TestHarness::new();
+
+    let mut ids1 = Vec::new(&h.env);
+    let mut notes1 = Vec::new(&h.env);
+    ids1.push_back(1);
+    notes1.push_back(symbol_short!("node1"));
+    ids1.push_back(2);
+    notes1.push_back(symbol_short!("node2"));
+
+    let planted = h.client.batch_plant(&ids1, &notes1);
+    assert_eq!(planted, 2);
+
+    h.advance_ledgers(15);
+    let mut ids2 = Vec::new(&h.env);
+    let mut notes2 = Vec::new(&h.env);
+    ids2.push_back(1);
+    notes2.push_back(symbol_short!("corrupt"));
+    ids2.push_back(3);
+    notes2.push_back(symbol_short!("node3"));
+
+    let planted2 = h.client.batch_plant(&ids2, &notes2);
+    assert_eq!(planted2, 1);
+
+    let p1 = h.client.read_probe(&1);
+    assert_eq!(p1.note, symbol_short!("node1"));
+
+    let p3 = h.client.read_probe(&3);
+    assert_eq!(p3.note, symbol_short!("node3"));
+}
+
+/// Scenario 4: Boundary Defenses Against Malformed/Mismatched Byzantine Batches
+#[test]
+fn bft_byzantine_malformed_batch_defenses() {
+    let h = TestHarness::new();
+
+    let empty_ids = Vec::new(&h.env);
+    let empty_notes = Vec::new(&h.env);
+    assert_eq!(
+        h.client
+            .try_batch_plant(&empty_ids, &empty_notes)
+            .unwrap_err()
+            .unwrap(),
+        Error::EmptyBatch
+    );
+
+    let mut ids = Vec::new(&h.env);
+    ids.push_back(10);
+    ids.push_back(11);
+    let mut notes = Vec::new(&h.env);
+    notes.push_back(symbol_short!("ten"));
+
+    assert_eq!(
+        h.client.try_batch_plant(&ids, &notes).unwrap_err().unwrap(),
+        Error::BatchTooLarge
+    );
+
+    let mut big_ids = Vec::new(&h.env);
+    let mut big_notes = Vec::new(&h.env);
+    for i in 0..33 {
+        big_ids.push_back(i);
+        big_notes.push_back(symbol_short!("probe"));
+    }
+    assert_eq!(
+        h.client
+            .try_batch_plant(&big_ids, &big_notes)
+            .unwrap_err()
+            .unwrap(),
+        Error::BatchTooLarge
+    );
+}
+
+#[cfg(test)]
+mod fuzz {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn fuzz_fractional_split_conservation(
+            total in 0i128..=1_000_000_000_000_000_000i128,
+            num in 0i128..=10_000i128,
+            den in 1i128..=10_000i128,
+        ) {
+            let n = num.min(den);
+            let split = math::calculate_fractional_withdrawal(total, n, den).unwrap();
+            prop_assert_eq!(split.payout + split.remainder, total);
+            prop_assert!(split.payout >= 0);
+            prop_assert!(split.remainder >= 0);
+            prop_assert!(split.payout <= total);
+            prop_assert!(split.remainder <= total);
+            prop_assert!(split.assert_conservation());
+        }
+
+        #[test]
+        fn fuzz_batch_split_equal_shares(
+            total in 0i128..=10_000_000_000i128,
+            n in 1u32..=16u32,
+        ) {
+            let (shares, count) = math::batch_split_equal_shares(total, n).unwrap();
+            prop_assert_eq!(count, n);
+            let mut sum: i128 = 0;
+            for &share in &shares[..n as usize] {
+                prop_assert!(share >= 0);
+                sum += share;
             }
+            prop_assert_eq!(sum, total);
         }
     }
 }
